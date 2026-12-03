@@ -14,7 +14,7 @@ from ._AGeWidgets import *
 
 #region Special Imports
 
-from distutils.spawn import find_executable
+from shutil import which as find_executable
 if find_executable('latex') and find_executable('dvipng'): LaTeX_dvipng_Installed = True
 else : LaTeX_dvipng_Installed = False
 

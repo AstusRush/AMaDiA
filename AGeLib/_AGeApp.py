@@ -113,7 +113,6 @@ class AGeApp(QtWidgets.QApplication):
         self.AppSpecificThemes = {}
         
         self.installEventFilter(self)
-        self.aboutToQuit.connect(lambda: self._saveClipboard())
         
         self.advanced_mode = False
         
@@ -276,37 +275,6 @@ class AGeApp(QtWidgets.QApplication):
         else:
             print("Could not save Screenshot: Could not validate save location")
             NC(1,"Could not save Screenshot: Could not validate save location",func="AGeApp.eventFilter",input=self.AGeLibPath)
-    
-    def _saveClipboard(self):
-        """
-        On MS Windows this method ensures that the clipboard is kept:\n
-        The contents of the clipboard are only stored as references.
-        When you copy text from an application it can be pasted in all other applications
-        but as soon as you close the application the reference is no longer valid and the clipboard is empty.  \n
-        Note: This is not a problem if the user has a clipboard manager as they don't use references but instead copy the data.  \n
-        On MS Windows this method writes the text into the clipboard.
-        On other platforms it gives the clipboard manager an additional chance to copy the data.  \n
-        This method is called automatically when the application exits and does not need to be called manually
-        except if you expect your program to crash regularly and want to ensure that the clipboard is not lost
-        on systems that have no active clipboard manager.
-        """
-        clipboard = QtWidgets.QApplication.clipboard()
-        if platform.system() == 'Windows':
-            try:
-                import win32clipboard #type: ignore
-                text = clipboard.text()
-                win32clipboard.OpenClipboard()
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardText(text)
-                win32clipboard.CloseClipboard()
-            except:
-                print("Could not save clipboard data:")
-                ExceptionOutput(sys.exc_info())
-        else:
-            #print("Clipboard is only saved if a clipboard manager is installed due to OS limitations.")
-            event = QtCore.QEvent(QtCore.QEvent.Clipboard)
-            QtWidgets.QApplication.sendEvent(clipboard, event)
-            self.processEvents()
     
     def toggleAdvancedMode(self, checked):
         # type: (bool) -> None
