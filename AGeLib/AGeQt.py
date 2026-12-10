@@ -361,6 +361,26 @@ try:
         #region PyQt6 weirdness
         QtGui.QMouseEvent.globalPos = lambda self: QtGui.QMouseEvent.globalPosition(self).toPoint()
         QtGui.QMouseEvent.pos = lambda self: QtGui.QMouseEvent.position(self).toPoint()
+        
+        # PyQt6 removed all trailing-underscore .exec_() methods in favor of .exec().
+        # We wrap `_cls.exec` in a Python function so SIP static/instance hybrid methods
+        # (like QMenu.exec and QMessageBox.exec) bind `self` properly as instance methods.
+        for _cls in (
+            QtWidgets.QApplication,
+            QtWidgets.QMenu,
+            QtWidgets.QDialog,
+            QtWidgets.QMessageBox,
+            QtWidgets.QInputDialog,
+            QtWidgets.QFileDialog,
+            QtWidgets.QColorDialog,
+            QtWidgets.QFontDialog,
+            QtCore.QEventLoop,
+            QtCore.QThread,
+            QtCore.QCoreApplication,
+            QtGui.QDrag,
+        ):
+            if hasattr(_cls, "exec") and not hasattr(_cls, "exec_"):
+                _cls.exec_ = lambda self, *args, _orig_exec=_cls.exec, **kwargs: _orig_exec(self, *args, **kwargs)
         #endregion PyQt6 weirdness
         print("Warning! PyQt6 has fundamental api changes! I have tried some dark python magic to make everything compatible but there are some limits to this magic and I might have missed some things...")
         QtWidgets.QApplication.addLibraryPath(PluginPath)
@@ -425,6 +445,262 @@ except: #TODO: Try to import other Qt Distribution in case PyQt5 is not installe
     builtins.QtVersion = "PyQt5"
 else:
     builtins.QtVersion = v
+
+import types
+import weakref
+import functools
+
+#region Automatic Lambda Signal Cleanup Patch
+# In this section we monkey-patch Qt's bound signals.
+# The problem is that AGeIDE encourages connecting signals to lambda functions in order to react to live code changes.
+# This, however, prevents Qt from tracking the lifetime of the receiver objects,
+#   which stops automatic signal disconnection when a receiver is destroyed (causing RuntimeErrors).
+# With this monkey-patch, we inspect the lambda's closure and arguments for any captured QObject instances
+#   and ensure the signal is automatically disconnected once any of those QObjects (or the sender) is destroyed.
+
+def _make_cpp_alive_checker():
+    """Returns a function `is_alive(qobj) -> bool` across PyQt5, PyQt6, PySide2, and PySide6."""
+    for mod_name, fn_name, invert in (
+        ("PyQt6.sip", "isdeleted", True),
+        ("PyQt5.sip", "isdeleted", True),
+        ("sip", "isdeleted", True),
+        ("shiboken6", "isValid", False),
+        ("shiboken2", "isValid", False),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[fn_name])
+            fn = getattr(mod, fn_name)
+            return (lambda obj, f=fn: not f(obj)) if invert else fn
+        except Exception:
+            pass
+    return lambda obj: obj is not None
+
+
+_is_cpp_alive = _make_cpp_alive_checker()
+
+
+def _safe_weakref(obj):
+    """Creates a weakref to `obj`, returning a dummy dead-ref callable if unsupported."""
+    if obj is None:
+        return lambda: None
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return lambda: None
+
+
+def _extract_captured_qobjects(fn):
+    """
+    Inspects a Python function, lambda, or functools.partial's closure,
+    default arguments, and bound arguments (plus 1 level of standard containers)
+    to find QObject instances whose lifetime should govern the signal connection.
+    """
+    qobjects = []
+    seen = set()
+    
+    def _add(obj, depth=0):
+        if obj is None or isinstance(obj, (bool, int, float, str, bytes, type)):
+            return
+        try:
+            if isinstance(obj, QtCore.QObject):
+                obj_id = id(obj)
+                if obj_id not in seen:
+                    seen.add(obj_id)
+                    qobjects.append(obj)
+                return
+        except Exception:
+            return
+        
+        if depth == 0:
+            try:
+                if isinstance(obj, (list, tuple, set, frozenset)):
+                    for item in obj:
+                        _add(item, depth=1)
+                elif isinstance(obj, dict):
+                    for k, v in obj.items():
+                        _add(k, depth=1)
+                        _add(v, depth=1)
+            except Exception:
+                pass
+    
+    if isinstance(fn, functools.partial):
+        for arg in fn.args:
+            _add(arg)
+        if fn.keywords:
+            for val in fn.keywords.values():
+                _add(val)
+        fn = fn.func
+    
+    if isinstance(fn, types.FunctionType):
+        if fn.__closure__:
+            for cell in fn.__closure__:
+                try:
+                    _add(cell.cell_contents)
+                except ValueError:
+                    pass
+        if fn.__defaults__:
+            for val in fn.__defaults__:
+                _add(val)
+        if fn.__kwdefaults__:
+            for val in fn.__kwdefaults__.values():
+                _add(val)
+    
+    return qobjects
+
+
+def _get_signal_sender(bound_signal):
+    """Returns the sender QObject of a bound signal across PyQt5, PyQt6, PySide2, and PySide6."""
+    sender = getattr(bound_signal, "__self__", None)
+    if sender is not None:
+        return sender
+    parent_fn = getattr(bound_signal, "parent", None)
+    if callable(parent_fn):
+        try:
+            return parent_fn()
+        except Exception:
+            return None
+    return None
+
+
+def _is_invalid_connection(conn):
+    """Safely checks whether Qt rejected a connection (e.g., via Qt.UniqueConnection)."""
+    if conn is False:
+        return True
+    if conn is None or isinstance(conn, bool):
+        return False
+    try:
+        return not bool(conn)
+    except Exception:
+        return False
+
+
+def _is_untracked_python_callable(slot):
+    """
+    Returns True for plain Python functions/lambdas (and partials wrapping them)
+    whose QObject references Qt does not automatically track upon destruction.
+    """
+    if isinstance(slot, functools.partial):
+        return isinstance(slot.func, types.FunctionType)
+    return isinstance(slot, types.FunctionType)
+
+
+def _patch_bound_signal_connect():
+    """
+    Overloads bound signal `.connect()` so that connections to Python functions
+    or lambdas capturing QObjects are automatically disconnected when any
+    captured QObject (or the sender) is destroyed.
+    """
+    if builtins.QtVersion in ("PyQt5", "PyQt6"):
+        bound_signal_cls = QtCore.pyqtBoundSignal
+    else:
+        bound_signal_cls = getattr(QtCore, "SignalInstance", None)
+        if bound_signal_cls is None:
+            tmp = QtCore.QObject()
+            bound_signal_cls = type(tmp.destroyed)
+            del tmp
+    
+    original_connect = bound_signal_cls.connect
+    original_disconnect = bound_signal_cls.disconnect
+    static_qobj_disconnect = getattr(QtCore.QObject, "disconnect", None)
+    
+    def _disconnect_quietly(sig, slot_or_conn):
+        if sig is None or slot_or_conn is None or isinstance(slot_or_conn, bool):
+            return
+        try:
+            original_disconnect(sig, slot_or_conn)
+        except Exception:
+            pass
+    
+    def _safe_connect(self, slot, *args, **kwargs):
+        conn = original_connect(self, slot, *args, **kwargs)
+        
+        if _is_invalid_connection(conn):
+            return conn
+        
+        if _is_untracked_python_callable(slot):
+            receivers = _extract_captured_qobjects(slot)
+            if receivers:
+                sender_obj = _get_signal_sender(self)
+                sender_ref = _safe_weakref(sender_obj)
+                sig_ref = _safe_weakref(self)
+                state = {"slot": slot, "conn": conn, "hooks": [], "done": False}
+                
+                def _cleanup(sender_dying=False):
+                    if state["done"]:
+                        return
+                    state["done"] = True
+                    
+                    fn = state["slot"]
+                    handle = state["conn"]
+                    hooks = state["hooks"]
+                    state["slot"] = None
+                    state["conn"] = None
+                    state["hooks"] = []
+                    
+                    # Only disconnect from sender if sender is still alive in C++.
+                    # If sender is dying/dead, Qt's C++ ~QObject already severed all connections.
+                    if not sender_dying:
+                        snd = sender_ref()
+                        if snd is not None and _is_cpp_alive(snd):
+                            disconnected = False
+                            # 1. Static QObject.disconnect(handle) works without needing `sig`
+                            #    and handles overloaded signals (PyQt5 >= 5.11, PyQt6, PySide6).
+                            if (
+                                static_qobj_disconnect is not None
+                                and handle is not None
+                                and not isinstance(handle, bool)
+                            ):
+                                try:
+                                    disconnected = bool(static_qobj_disconnect(handle))
+                                except Exception:
+                                    pass
+                            
+                            # 2. Fallback via weakref to bound signal (older PyQt5 / PySide2)
+                            if not disconnected:
+                                live_sig = sig_ref()
+                                if live_sig is not None:
+                                    if handle is not None and not isinstance(handle, bool):
+                                        try:
+                                            original_disconnect(live_sig, handle)
+                                            disconnected = True
+                                        except Exception:
+                                            pass
+                                    if not disconnected:
+                                        _disconnect_quietly(live_sig, fn)
+                    
+                    # Disconnect remaining `destroyed` hooks on still-alive sibling QObjects
+                    for obj_ref, d_conn in hooks:
+                        obj = obj_ref()
+                        if obj is not None and _is_cpp_alive(obj):
+                            _disconnect_quietly(obj.destroyed, d_conn)
+                
+                if isinstance(sender_obj, QtCore.QObject):
+                    try:
+                        s_conn = original_connect(sender_obj.destroyed, lambda *_: _cleanup(True))
+                        state["hooks"].append((sender_ref, s_conn))
+                    except RuntimeError:
+                        pass
+                
+                for rcv in receivers:
+                    if rcv is sender_obj:
+                        continue
+                    try:
+                        d_conn = original_connect(rcv.destroyed, lambda *_: _cleanup(False))
+                        state["hooks"].append((_safe_weakref(rcv), d_conn))
+                    except RuntimeError:
+                        pass
+        
+        return conn
+    
+    try:
+        bound_signal_cls.connect = _safe_connect
+    except TypeError:
+        print(f"Warning: Could not overload .connect on {bound_signal_cls} in {builtins.QtVersion}.")
+
+
+_patch_bound_signal_connect()
+#endregion Automatic Lambda Signal Cleanup Patch
+
 
 print(builtins.QtVersion,"loaded")
 
